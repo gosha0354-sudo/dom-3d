@@ -608,11 +608,51 @@ function fresh(id){clearTimeout(joinT);if(peer&&peer.destroy)peer.destroy();peer
  peer.on('error',fail);peer.on('disconnected',()=>setTimeout(revive,2000));return peer}
 function revive(){if(peer&&peer.disconnected&&!peer.destroyed)peer.reconnect()}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)revive()});
-function library(done,i=0){
- if(window.Peer)return done();say('Подключение…');
- const urls=['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js','https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js'];
- const q=document.createElement('script');q.src=urls[i];q.onload=done;q.onerror=()=>i<2?library(done,i+1):say('Не загрузилась сетевая библиотека. Проверьте интернет.');document.head.appendChild(q);
+// связь через публичные MQTT-серверы (вместо PeerJS): пробуем сразу несколько
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const enc=new TextEncoder(),dec=new TextDecoder();
+const mstr=s=>{const b=enc.encode(s);return[b.length>>8,b.length&255,...b]};
+function packet(head,body){const len=[];let n=body.length;do{let d=n%128;n=n/128|0;len.push(n?d|128:d)}while(n);return new Uint8Array([head,...len,...body])}
+class Emitter{constructor(){this.h={}}on(k,f){this.h[k]=f}emit(k,a){this.h[k]&&this.h[k](a)}}
+class Conn extends Emitter{
+ constructor(p,id){super();this.p=p;this.peer=id;this.open=false;this.ws=null;this.seen=Date.now()}
+ send(d){this.p.pub(this.ws,this.peer,{d})}
+ close(){if(this.dead)return;this.dead=true;this.open=false;clearInterval(this.syn);delete this.p.conns[this.peer];this.emit('close')}
 }
+class MqttPeer extends Emitter{
+ constructor(id){super();this.id=id||'g'+Math.random().toString(36).slice(2,12);this.conns={};this.socks=[];this.disconnected=false;this.destroyed=false;
+  BROKERS.forEach(u=>this.dial(u));
+  this.fail=setTimeout(()=>{if(!this.opened)this.emit('error',{type:'network'})},12000);
+  this.beat=setInterval(()=>{this.socks.forEach(w=>w.ready&&w.send(packet(0xC0,[])));
+   Object.values(this.conns).forEach(c=>{if(c.open&&Date.now()-c.seen>60000)c.close()})},20000)}
+ dial(url){if(this.destroyed)return;let w;try{w=new WebSocket(url,'mqtt')}catch(e){return}
+  w.binaryType='arraybuffer';this.socks.push(w);let buf=[];
+  w.onopen=()=>w.send(packet(0x10,[...mstr('MQTT'),4,2,0,60,...mstr('mm'+Math.random().toString(36).slice(2,14))]));
+  w.onclose=()=>{this.socks=this.socks.filter(x=>x!==w);if(!this.destroyed)setTimeout(()=>this.dial(url),3000)};
+  w.onmessage=e=>{for(const x of new Uint8Array(e.data))buf.push(x);
+   for(;;){let len=0,mul=1,i=1,d;do{if(i>=buf.length)return;d=buf[i++];len+=(d&127)*mul;mul*=128}while(d&128);
+    if(buf.length<i+len)return;const type=buf[0]>>4,body=buf.slice(i,i+len);buf=buf.slice(i+len);
+    if(type===2&&body[1]===0)w.send(packet(0x82,[0,1,...mstr('meimei-dom/'+this.id),0]));
+    if(type===9){w.ready=true;if(!this.opened){this.opened=true;clearTimeout(this.fail);this.emit('open')}}
+    if(type===3){const t=body[0]*256+body[1];try{this.got(w,JSON.parse(dec.decode(new Uint8Array(body.slice(2+t)))))}catch(err){console.error(err)}}
+   }}}
+ pub(w,to,m){if(!w||!w.ready)w=this.socks.find(x=>x.ready);if(w)w.send(packet(0x30,[...mstr('meimei-dom/'+to),...enc.encode(JSON.stringify({...m,from:this.id}))]))}
+ got(w,m){let c=this.conns[m.from];
+  if(m.syn){if(!c){c=this.conns[m.from]=new Conn(this,m.from);c.open=true;c.ws=w;this.emit('connection',c)}return this.pub(w,m.from,{ack:1})}
+  if(!c)return;c.seen=Date.now();
+  if(m.ack){if(!c.open){c.ws=w;c.open=true;clearInterval(c.syn);c.emit('open')}return}
+  if(m.bye)return c.close();
+  c.ws=w;c.emit('data',m.d)}
+ connect(id){const c=this.conns[id]=new Conn(this,id);let n=0;
+  c.syn=setInterval(()=>{if(++n>12){clearInterval(c.syn);return this.emit('error',{type:'peer-unavailable'})}
+   this.socks.forEach(w=>w.ready&&this.pub(w,id,{syn:1}))},1000);return c}
+ reconnect(){}
+ destroy(){this.destroyed=true;clearTimeout(this.fail);clearInterval(this.beat);
+  Object.values(this.conns).forEach(c=>{this.pub(c.ws,c.peer,{bye:1});c.dead=true;clearInterval(c.syn)});this.socks.forEach(w=>w.close())}
+}
+window.Peer=MqttPeer;
+addEventListener('pagehide',e=>{if(!e.persisted&&peer)peer.destroy()});
+function library(done){done()}
 const fail=e=>{
  clearTimeout(joinT);
  const type=e&&e.type;
@@ -622,10 +662,24 @@ const fail=e=>{
   type==='server-error'?'сервер комнат временно недоступен':(type||'неизвестная ошибка');
  say('Ошибка сети: '+msg);
 };
-const person=(color,label)=>{const make=(w,h,draw)=>{const c=document.createElement('canvas');c.width=w;c.height=h;draw(c.getContext('2d'));const t=new T.CanvasTexture(c);t.encoding=T.sRGBEncoding;return new T.Sprite(new T.SpriteMaterial({map:t,alphaTest:.3}))};
- const body=make(128,256,g=>{g.fillStyle=color;g.fillRect(34,90,60,100);g.fillStyle='#2b3550';g.fillRect(38,188,22,66);g.fillRect(68,188,22,66);g.fillStyle='#f0c49c';g.beginPath();g.arc(64,50,36,0,7);g.fill();g.fillStyle='#222';g.fillRect(48,42,8,8);g.fillRect(72,42,8,8)});
- const tg=make(256,64,g=>{g.font='bold 34px Georgia';g.textAlign='center';g.fillStyle='#000';g.fillRect(0,8,256,48);g.fillStyle='#fff';g.fillText(label,128,43)});
- body.center.set(.5,0);body.scale.set(.75,1.5,1);tg.scale.set(1,.25,1);S.add(body,tg);return{body,tg}};
+const person=(color,label)=>{
+ const body=new T.Group(),mat=c=>new T.MeshLambertMaterial({color:new T.Color(c).convertSRGBToLinear()});
+ const shirt=mat(color),skin=mat('#f0c49c'),pants=mat('#2b3550'),dark=mat('#3a2416'),black=mat('#111111');
+ const add=(to,geo,m,x,y,z)=>{const o=new T.Mesh(geo,m);o.position.set(x,y,z);o.castShadow=true;to.add(o);return o};
+ const box=(w,h,d)=>new T.BoxGeometry(w,h,d),ball=r=>new T.SphereGeometry(r,14,10),tube=(a,b,h)=>new T.CylinderGeometry(a,b,h,10);
+ const limb=(x,y,len,r,m,end,em)=>{const g=new T.Group();g.position.set(x,y,0);body.add(g);add(g,tube(r,r*.85,len),m,0,-len/2,0);add(g,end,em,0,-len,em===dark?.04:0);return g};
+ const legs=[-.11,.11].map(x=>limb(x,.62,.56,.085,pants,box(.15,.11,.23),dark));
+ const arms=[-.27,.27].map(x=>limb(x,1.07,.42,.065,shirt,ball(.07),skin));
+ const torso=add(body,tube(.21,.17,.52),shirt,0,.86,0);add(body,ball(.21),shirt,0,1.1,0).scale.y=.5;
+ add(body,ball(.21),skin,0,1.35,0);add(body,ball(.225),dark,0,1.4,-.03).scale.y=.85;
+ [-.075,.075].forEach(x=>add(body,ball(.028),black,x,1.36,.2));
+ let px=0,pz=0,moved=0,yaw=0;
+ torso.onBeforeRender=()=>{const t=performance.now(),dx=body.position.x-px,dz=body.position.z-pz;
+  if(dx*dx+dz*dz>.0004){yaw=Math.atan2(dx,dz);moved=t;px=body.position.x;pz=body.position.z}
+  body.rotation.y+=Math.atan2(Math.sin(yaw-body.rotation.y),Math.cos(yaw-body.rotation.y))*.2;
+  const w=t-moved<250?Math.sin(t*.012)*.7:0;legs[0].rotation.x=w;legs[1].rotation.x=-w;arms[0].rotation.x=-w;arms[1].rotation.x=w};
+ const c=document.createElement('canvas');c.width=256;c.height=64;const g=c.getContext('2d');g.font='bold 34px Georgia';g.textAlign='center';g.fillStyle='#000';g.fillRect(0,8,256,48);g.fillStyle='#fff';g.fillText(label,128,43);
+ const tex=new T.CanvasTexture(c);tex.encoding=T.sRGBEncoding;const tg=new T.Sprite(new T.SpriteMaterial({map:tex}));tg.scale.set(1,.25,1);S.add(body,tg);return{body,tg}};
 function begin(cfg){
  enter();setHouse(cfg.map||0);
  net.cfg=cfg;found=0;coins.forEach((c,i)=>{S.remove(c);if(cfg.coins.includes(i))S.add(c)});total=cfg.coins.length;
@@ -1367,5 +1421,46 @@ requestAnimationFrame(()=>setTimeout(()=>{
  if(window.THREE)requestAnimationFrame(()=>requestAnimationFrame(()=>document.getElementById('load').remove()));
 },30));
 </script>
+<style>
+/* подгонка под разные экраны */
+html body #start{overflow-y:auto;justify-content:safe center;touch-action:pan-y}
+html body #start button{flex-shrink:0}
+html body #panel,html body #set,html body #net>div,html body #tut>div,html body #adm{box-sizing:border-box;max-width:94vw}
+html body #panel,html body #set{max-height:calc(100dvh - 16px)!important;overflow-y:auto}
+html body #panel{top:8px!important}
+html body #net{overscroll-behavior:contain;padding-bottom:40vh}
+html body input,html body select{font-size:16px!important}
+@media (max-width:380px){
+ html body #dash,html body #jump{width:70px;height:70px;font-size:16px}
+ html body #duck{width:56px;height:56px;font-size:14px;right:calc(92px + env(safe-area-inset-right))}
+ html body #inv button{width:42px;height:42px}
+ html body #coins,html body #shop,html body #gear,html body #inv,html body #msg{zoom:1}
+}
+@media (max-height:460px){
+ html body #start{gap:6px;padding-top:8px;padding-bottom:8px}
+ html body #start h1{font-size:clamp(22px,10vh,40px);margin:0}
+ html body #start button{padding:8px 16px;font-size:15px;width:min(230px,45vw)}
+ html body #help{display:none}
+}
+</style>
+<script>
+// нажатие в любом месте вне поля ввода убирает клавиатуру; Enter тоже
+const hideKeys=()=>{const a=document.activeElement;if(a&&a.matches('input,textarea'))a.blur()};
+['pointerdown','touchstart'].forEach(k=>document.addEventListener(k,e=>{if(!e.target.closest('input,textarea,label'))hideKeys()},{capture:true,passive:true}));
+document.addEventListener('keydown',e=>{if(e.key==='Enter')hideKeys()},true);
+</script>
+<script type="text/x-game">
+// режим для слабых устройств
+{let low=false;try{low=localStorage.getItem('meimeiLow')==='1'}catch(e){}
+const ratio=R.setPixelRatio.bind(R);let want=Math.min(devicePixelRatio,2);
+R.setPixelRatio=v=>{want=v;ratio(low?.6:v)};
+const btn=document.createElement('button');$('set').insertBefore(btn,$('shut'));
+const apply=()=>{R.setPixelRatio(want);R.setSize(innerWidth,innerHeight);R.shadowMap.enabled=!low;
+ S.traverse(o=>{if(o.material)[].concat(o.material).forEach(m=>m.needsUpdate=true)});
+ document.documentElement.classList.toggle('low',low);btn.textContent='Слабое устройство: '+(low?'вкл':'выкл')};
+btn.onclick=()=>{low=!low;try{localStorage.setItem('meimeiLow',low?'1':'0')}catch(e){}apply()};
+apply()}
+</script>
+<style>html.low *,html.low *::before,html.low *::after{animation:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:none!important;text-shadow:none!important}html.low #start i{display:none}</style>
 </body>
 </html>
